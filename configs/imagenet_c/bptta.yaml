@@ -1,0 +1,44 @@
+MODEL:
+  ARCH: resnet50
+INPUT:
+  SIZE:
+    - 224
+    - 224
+CORRUPTION:
+  DATASET: imagenet
+  NUM_CLASS: 1000
+  NUM_EX: 5000
+  SEVERITY:
+    - 5
+  TYPE:
+    - brightness
+    - zoom_blur
+    - contrast
+    - motion_blur
+    - snow
+    - fog
+    - defocus_blur
+    - jpeg_compression
+    - glass_blur
+    - frost
+    - pixelate
+    - gaussian_noise
+    - elastic_transform
+    - shot_noise
+    - impulse_noise
+ADAPTER:
+  NAME: "bptta"
+  BPTTA:
+    CONF_THRESH: 0.5
+    MEMORY_SIZE: 1000
+    BATCH_SIZE_PER_CLASS: 1
+    MEMORY_PER_CLASS: 1
+    NU: 0.001
+    LAMBDA: 100.0
+    LAMBDA_PROTO: 0.5
+TEST:
+  BATCH_SIZE: 64
+LOADER:
+  SAMPLER:
+    TYPE: "temporal"
+    GAMMA: 0.0001

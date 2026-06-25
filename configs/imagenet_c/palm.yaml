@@ -1,0 +1,47 @@
+MODEL:
+  ARCH: resnet50
+INPUT:
+  SIZE:
+    - 224
+    - 224
+CORRUPTION:
+  DATASET: imagenet
+  NUM_CLASS: 1000
+  NUM_EX: 5000
+  SEVERITY:
+    - 5
+  TYPE:
+    - brightness
+    - zoom_blur
+    - contrast
+    - motion_blur
+    - snow
+    - fog
+    - defocus_blur
+    - jpeg_compression
+    - glass_blur
+    - frost
+    - pixelate
+    - gaussian_noise
+    - elastic_transform
+    - shot_noise
+    - impulse_noise
+TEST:
+  BATCH_SIZE: 64
+ADAPTER:
+  NAME: "palm"
+  PALM:
+    BETA3: 0.5 # (1-alpha)
+    TEMP: 1000.0
+    THRESH: 0.3
+    LAMBDA: 0.01
+OPTIM:
+  METHOD: Adam
+  STEPS: 1
+  BETA: 0.9
+  LR: 5e-5
+  WD: 0.
+LOADER:
+  SAMPLER:
+    TYPE: "temporal"
+    GAMMA: 0.0001

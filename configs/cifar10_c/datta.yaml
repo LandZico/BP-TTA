@@ -1,0 +1,47 @@
+MODEL:
+  ARCH: Standard
+INPUT:
+  SIZE:
+    - 32
+    - 32
+CORRUPTION:
+  DATASET: cifar10
+  NUM_CLASS: 10
+  SEVERITY:
+    - 5
+  TYPE:
+    - brightness
+    - zoom_blur
+    - contrast
+    - motion_blur
+    - snow
+    - fog
+    - defocus_blur
+    - jpeg_compression
+    - glass_blur
+    - frost
+    - pixelate
+    - gaussian_noise
+    - elastic_transform
+    - shot_noise
+    - impulse_noise
+ADAPTER:
+  NAME: "datta"
+  DATTA:
+    ALPHA: 0.5
+    THETA: 0.8
+    WINDOW_SHORT: 3
+    WINDOW_LONG: 15
+    TAU: 1.1
+TEST:
+  BATCH_SIZE: 64
+OPTIM:
+  METHOD: Adam
+  STEPS: 1
+  BETA: 0.9
+  LR: 1e-4
+  WD: 0.
+LOADER:
+  SAMPLER:
+    TYPE: "temporal"
+    GAMMA: 0.1

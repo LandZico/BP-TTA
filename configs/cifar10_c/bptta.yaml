@@ -1,0 +1,43 @@
+MODEL:
+  ARCH: Standard
+INPUT:
+  SIZE:
+    - 32
+    - 32
+CORRUPTION:
+  DATASET: cifar10
+  NUM_CLASS: 10
+  SEVERITY:
+    - 5
+  TYPE:
+    - brightness
+    - zoom_blur
+    - contrast
+    - motion_blur
+    - snow
+    - fog
+    - defocus_blur
+    - jpeg_compression
+    - glass_blur
+    - frost
+    - pixelate
+    - gaussian_noise
+    - elastic_transform
+    - shot_noise
+    - impulse_noise
+ADAPTER:
+  NAME: "bptta"
+  BPTTA:
+    CONF_THRESH: 0.8
+    MEMORY_SIZE: 100
+    BATCH_SIZE_PER_CLASS: 8
+    MEMORY_PER_CLASS: 10
+    NU: 0.001
+    LAMBDA: 10.0
+    LAMBDA_PROTO: 0.3
+TEST:
+  BATCH_SIZE: 64
+LOADER:
+  SAMPLER:
+    TYPE: "temporal"
+    GAMMA: 0.1
