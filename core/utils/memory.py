@@ -118,387 +118,307 @@ class CSTU:
 
         tmp_age = [x / self.capacity for x in tmp_age]
 
-        return tmp_data, tmp_labels, tmp_age, tmp_conf  
+        return tmp_data, tmp_labels, tmp_age, tmp_conf
 
-class MB:
-    def __init__(self, capacity, num_class, per_class):
-        self.capacity = capacity
-        self.num_class = num_class
-        self.per_class = per_class
 
-        self.data: list[list[MemoryItem]] = [[] for _ in range(self.num_class)]
-    
-    def get_occupancy(self):
-        occupancy = 0
-        for data_per_cls in self.data:
-            occupancy += len(data_per_cls)
-        return occupancy
-    
-    def per_class_dist(self):
-        per_class_occupied = [0] * self.num_class
-        for cls, class_list in enumerate(self.data):
-            per_class_occupied[cls] = len(class_list)
-        return per_class_occupied
+class CRMBItem:
+    def __init__(self, data, confidence):
+        self.data = data
+        self.confidence = confidence
 
-    def add_instance(self, instance):
-        if len(instance) == 4:
-            x, prediction, uncertainty, confidence = instance
-            domain = None
+
+class CRMB:
+    """Maintain a time-decayed reservoir for each predicted class.
+
+    Half-life is measured in arriving samples across all classes. Each class
+    stores full items and at most one partial item, included on read with
+    probability equal to the fractional part of its expected sample size.
+    """
+
+    _EPSILON = 1e-10
+
+    def __init__(self, num_class, per_class, confidence_threshold, half_life):
+        if int(num_class) != num_class or num_class <= 0:
+            raise ValueError("num_class must be a positive integer")
+        if int(per_class) != per_class or per_class <= 0:
+            raise ValueError("per_class must be a positive integer")
+        if not 0.0 <= confidence_threshold <= 1.0:
+            raise ValueError("confidence_threshold must be in [0, 1]")
+        if half_life <= 0:
+            raise ValueError("half_life must be positive")
+
+        self.num_class = int(num_class)
+        self.per_class = int(per_class)
+        self.capacity = self.num_class * self.per_class
+        self.confidence_threshold = float(confidence_threshold)
+        self.half_life = float(half_life)
+        self.gamma = math.exp(-math.log(2.0) / self.half_life)
+
+        self.data = [[] for _ in range(self.num_class)]
+        self.partial = [None for _ in range(self.num_class)]
+        self.sample_size = [0.0 for _ in range(self.num_class)]
+        self.W = [0.0 for _ in range(self.num_class)]
+        self.rho = [1.0 for _ in range(self.num_class)]
+        self.S = [0.0 for _ in range(self.num_class)]
+        self.V = [0.0 for _ in range(self.num_class)]
+
+        self._sample_cache = None
+        self._class_dist_cache = None
+
+    @classmethod
+    def _normalize_size(cls, size):
+        size = max(0.0, float(size))
+        nearest_integer = round(size)
+        if nearest_integer > 0 and math.isclose(
+            size,
+            nearest_integer,
+            rel_tol=0.0,
+            abs_tol=cls._EPSILON,
+        ):
+            return float(nearest_integer)
+        return size
+
+    @classmethod
+    def _fractional_part(cls, size):
+        size = cls._normalize_size(size)
+        return size - math.floor(size)
+
+    @staticmethod
+    def _swap_one(full_items, partial_item):
+        target_index = random.randrange(len(full_items))
+        new_partial = full_items.pop(target_index)
+        if partial_item is not None:
+            full_items.append(partial_item)
+        return full_items, new_partial
+
+    @staticmethod
+    def _move_one(full_items):
+        target_index = random.randrange(len(full_items))
+        new_partial = full_items.pop(target_index)
+        return full_items, new_partial
+
+    @classmethod
+    def _downsample(cls, full_items, partial_item, sample_size, ratio):
+        sample_size = cls._normalize_size(sample_size)
+        if sample_size == 0.0:
+            return [], None, 0.0
+        if ratio < -cls._EPSILON or ratio > 1.0 + cls._EPSILON:
+            raise ValueError(f"downsample ratio must be in [0, 1], got {ratio}")
+
+        ratio = min(1.0, max(0.0, float(ratio)))
+        if ratio == 1.0:
+            return list(full_items), partial_item, sample_size
+
+        new_size = cls._normalize_size(ratio * sample_size)
+        if new_size == 0.0:
+            return [], None, 0.0
+
+        old_fraction = cls._fractional_part(sample_size)
+        new_fraction = cls._fractional_part(new_size)
+        old_floor = math.floor(sample_size)
+        new_floor = math.floor(new_size)
+        output_full = list(full_items)
+        output_partial = partial_item
+        uniform = random.random()
+
+        if new_floor == 0:
+            keep_old_partial_probability = old_fraction / sample_size
+            if uniform > keep_old_partial_probability:
+                output_full, output_partial = cls._swap_one(
+                    output_full,
+                    output_partial,
+                )
+            output_full = []
+        elif new_floor == old_floor:
+            denominator = 1.0 - new_fraction
+            no_swap_probability = (
+                1.0 - ratio * old_fraction
+            ) / denominator
+            no_swap_probability = min(1.0, max(0.0, no_swap_probability))
+            if uniform > no_swap_probability:
+                output_full, output_partial = cls._swap_one(
+                    output_full,
+                    output_partial,
+                )
+        elif uniform <= ratio * old_fraction:
+            output_full = random.sample(output_full, new_floor)
+            output_full, output_partial = cls._swap_one(
+                output_full,
+                output_partial,
+            )
         else:
-            raise ValueError(f"instance must have 4 or 5 elements, got {len(instance)}")
+            output_full = random.sample(output_full, new_floor + 1)
+            output_full, output_partial = cls._move_one(output_full)
 
-        new_item = MemoryItem(data=x, uncertainty=uncertainty, age=0, confidence=confidence, domain=domain)
-        new_score = self.heuristic_score(0, uncertainty)
-        if self.remove_instance(prediction, new_score):
-            self.data[prediction].append(new_item)
-        self.add_age()
+        if new_fraction == 0.0:
+            output_partial = None
 
-    def remove_instance(self, cls, score):
-        if self.get_occupancy() >= self.capacity:
-            class_list = self.data[cls]
-            class_occupied = len(class_list)
-            if class_occupied < self.per_class:
-                majority_classes = self.get_majority_classes()
-                self.remove_from_classes(majority_classes, score)
-                return True
+        return output_full, output_partial, new_size
+
+    @classmethod
+    def _union(cls, first, second):
+        first_full, first_partial, first_size = first
+        second_full, second_partial, second_size = second
+        first_size = cls._normalize_size(first_size)
+        second_size = cls._normalize_size(second_size)
+
+        if first_size == 0.0:
+            return list(second_full), second_partial, second_size
+        if second_size == 0.0:
+            return list(first_full), first_partial, first_size
+
+        combined_size = cls._normalize_size(first_size + second_size)
+        first_fraction = cls._fractional_part(first_size)
+        second_fraction = cls._fractional_part(second_size)
+        fraction_sum = first_fraction + second_fraction
+        output_full = list(first_full) + list(second_full)
+
+        if first_fraction == 0.0 and second_fraction == 0.0:
+            return output_full, None, combined_size
+        if first_fraction == 0.0:
+            return output_full, second_partial, combined_size
+        if second_fraction == 0.0:
+            return output_full, first_partial, combined_size
+
+        uniform = random.random()
+        if fraction_sum < 1.0 - cls._EPSILON:
+            first_probability = first_fraction / fraction_sum
+            output_partial = (
+                first_partial if uniform <= first_probability else second_partial
+            )
+        elif math.isclose(
+            fraction_sum,
+            1.0,
+            rel_tol=0.0,
+            abs_tol=cls._EPSILON,
+        ):
+            output_partial = None
+            selected_partial = (
+                first_partial if uniform <= first_fraction else second_partial
+            )
+            output_full.append(selected_partial)
+        else:
+            denominator = (1.0 - first_fraction) + (1.0 - second_fraction)
+            first_probability = (1.0 - first_fraction) / denominator
+            if uniform <= first_probability:
+                output_partial = first_partial
+                output_full.append(second_partial)
             else:
-                return self.remove_from_classes([cls], score)
-        class_list = self.data[cls]
-        class_occupied = len(class_list)
-        if class_occupied < self.per_class:
-            return True 
-        else:
-            return self.remove_from_classes([cls], score)
+                output_partial = second_partial
+                output_full.append(first_partial)
 
-    def remove_from_classes(self, classes: list[int], score_base):
-        max_class = None
-        max_index = None
-        max_score = None
-        for cls in classes:
-            for idx, item in enumerate(self.data[cls]):
-                uncertainty = item.uncertainty
-                age = item.age
-                score = self.heuristic_score(age=age, uncertainty=uncertainty)
-                if max_score is None or score >= max_score:
-                    max_score = score
-                    max_index = idx
-                    max_class = cls
+        return output_full, output_partial, combined_size
 
-        if max_class is not None:
-            if max_score > score_base:
-                self.data[max_class].pop(max_index)
-                return True
-            else:
-                return False
-        else:
-            return True
-
-    def get_majority_classes(self):
-        per_class_dist = self.per_class_dist()
-        max_occupied = max(per_class_dist)
-        classes = []
-        for i, occupied in enumerate(per_class_dist):
-            if occupied == max_occupied:
-                classes.append(i)
-        return classes
-
-
-    def heuristic_score(self, age, uncertainty):
-        gamma = 1.0 / self.capacity
-        score = math.exp(gamma * age) + uncertainty
-        return score
-
-    def add_age(self):
-        for class_list in self.data:
-            for item in class_list:
-                item.increase_age()
-        return
-
-    def get_memory(self):
-        tmp_data = []
-        tmp_labels = []
-        tmp_age = []
-        tmp_conf = []
+    def _refresh_sample_cache(self):
+        # Keep memory, occupancy and class counts consistent until the next write.
+        memory_data = []
+        memory_labels = []
+        memory_confidence = []
+        class_dist = [0 for _ in range(self.num_class)]
 
         for cls in range(self.num_class):
-            for item in self.data[cls]:
-                tmp_data.append(item.data)
-                tmp_labels.append(cls)
-                tmp_age.append(item.age)
-                tmp_conf.append(item.confidence)
+            sampled_items = list(self.data[cls])
+            fraction = self._fractional_part(self.sample_size[cls])
+            if (
+                self.partial[cls] is not None
+                and random.random() < fraction
+            ):
+                sampled_items.append(self.partial[cls])
 
-        tmp_age = [x / self.capacity for x in tmp_age]
+            class_dist[cls] = len(sampled_items)
+            for item in sampled_items:
+                memory_data.append(item.data)
+                memory_labels.append(cls)
+                memory_confidence.append(item.confidence)
 
-        return tmp_data, tmp_labels, tmp_age, tmp_conf  
+        self._sample_cache = (
+            memory_data,
+            memory_labels,
+            memory_confidence,
+        )
+        self._class_dist_cache = class_dist
 
-class PBRS():
-
-    def __init__(self, capacity, num_class):
-        self.num_class = num_class
-
-        self.data = [[[], [], []] for _ in range(self.num_class)] #feat, pseudo_cls, domain, cls, loss
-        self.counter = [0] * self.num_class
-        self.marker = [''] * self.num_class
-        self.capacity = capacity
-        pass
-    def print_class_dist(self):
-
-        print(self.get_occupancy_per_class())
-    def print_real_class_dist(self):
-
-        occupancy_per_class = [0] * self.num_class
-        for i, data_per_cls in enumerate(self.data):
-            for cls in data_per_cls[3]:
-                occupancy_per_class[cls] +=1
-        print(occupancy_per_class)
-
-    def get_memory(self):
-
-        data = self.data
-
-        tmp_data = [[], [], []]
-        for data_per_cls in data:
-            feats, cls, dls = data_per_cls
-            tmp_data[0].extend(feats)
-            tmp_data[1].extend(cls)
-            tmp_data[2].extend(dls)
-
-        return tmp_data
-
-    def get_occupancy(self):
-        occupancy = 0
-        for data_per_cls in self.data:
-            occupancy += len(data_per_cls[0])
-        return occupancy
-
-    def get_occupancy_per_class(self):
-        occupancy_per_class = [0] * self.num_class
-        for i, data_per_cls in enumerate(self.data):
-            occupancy_per_class[i] = len(data_per_cls[0])
-        return occupancy_per_class
-
-    def update_loss(self, loss_list):
-        for data_per_cls in self.data:
-            feats, cls, dls, _, losses = data_per_cls
-            for i in range(len(losses)):
-                losses[i] = loss_list.pop(0)
+    def _ensure_sample_cache(self):
+        if self._sample_cache is None:
+            self._refresh_sample_cache()
 
     def add_instance(self, instance):
-        assert (len(instance) == 5)
-        cls = instance[1]
-        self.counter[cls] += 1
-        is_add = True
+        """Process one (image, pseudo-label, confidence) in stream order."""
+        data, prediction, confidence = instance
+        prediction = int(prediction)
+        confidence = float(confidence)
+        if not 0 <= prediction < self.num_class:
+            raise ValueError(f"prediction must be in [0, {self.num_class})")
 
-        if self.get_occupancy() >= self.capacity:
-            is_add = self.remove_instance(cls)
-
-        if is_add:
-            for i, dim in enumerate(self.data[cls]):
-                dim.append(instance[i])
-
-    def get_largest_indices(self):
-
-        occupancy_per_class = self.get_occupancy_per_class()
-        max_value = max(occupancy_per_class)
-        largest_indices = []
-        for i, oc in enumerate(occupancy_per_class):
-            if oc == max_value:
-                largest_indices.append(i)
-        return largest_indices
-
-    def remove_instance(self, cls):
-        largest_indices = self.get_largest_indices()
-        if cls not in largest_indices: #  instance is stored in the place of another instance that belongs to the largest class
-            largest = random.choice(largest_indices)  # select only one largest class
-            tgt_idx = random.randrange(0, len(self.data[largest][0]))  # target index to remove
-            for dim in self.data[largest]:
-                dim.pop(tgt_idx)
-        else:# replaces a randomly selected stored instance of the same class
-            m_c = self.get_occupancy_per_class()[cls]
-            n_c = self.counter[cls]
-            u = random.uniform(0, 1)
-            if u <= m_c / n_c:
-                tgt_idx = random.randrange(0, len(self.data[cls][0]))  # target index to remove
-                for dim in self.data[cls]:
-                    dim.pop(tgt_idx)
-            else:
-                return False
-        return True
-
-class Reservoir(): # Time uniform
-    def __init__(self, capacity):
-        self.data = [[], [], []]
-        self.capacity = capacity
-        self.counter = 0
-
-    def get_memory(self):
-        return self.data
-
-    def get_occupancy(self):
-        return len(self.data[0])
-
-
-    def add_instance(self, instance):
-        assert (len(instance) == 3)
-        is_add = True
-        self.counter+=1
-
-        if self.get_occupancy() >= self.capacity:
-            is_add = self.remove_instance()
-
-        if is_add:
-            for i, dim in enumerate(self.data):
-                dim.append(instance[i])
-
-
-    def remove_instance(self):
-        m = self.get_occupancy()
-        n = self.counter
-        u = random.uniform(0, 1)
-        if u <= m / n:
-            tgt_idx = random.randrange(0, m)  # target index to remove
-            for dim in self.data:
-                dim.pop(tgt_idx)
+        # Compare against prior history, then count even rejected predictions.
+        if self.V[prediction] > 0.0:
+            historical_confidence = (
+                self.S[prediction] / self.V[prediction]
+            )
+            threshold = max(
+                self.confidence_threshold,
+                historical_confidence,
+            )
         else:
-            return False
-        return True
-    
-class FIFO:
-    def __init__(self, capacity):
-        self.data = [[], [], []]
-        self.capacity = capacity
-        pass
+            threshold = self.confidence_threshold
+        is_qualified = confidence >= threshold
 
-    def set_memory(self, state_dict):  # for tta_attack
-        self.data = [ls[:] for ls in state_dict['data']]
-        if 'capacity' in state_dict.keys():
-            self.capacity = state_dict['capacity']
+        self.S = [self.gamma * value for value in self.S]
+        self.V = [self.gamma * value for value in self.V]
+        self.S[prediction] += confidence
+        self.V[prediction] += 1.0
 
-    def save_state_dict(self):
-        dic = {}
-        dic['data'] = [ls[:] for ls in self.data]
-        dic['capacity'] = self.capacity
-        return dic
+        new_item = None
+        if is_qualified:
+            new_item = CRMBItem(
+                data=data.detach().cpu().clone(),
+                confidence=confidence,
+            )
 
-    def get_memory(self):
-        return self.data
+        # All classes decay at each step. Only qualified samples add weight.
+        for cls in range(self.num_class):
+            has_new_item = is_qualified and cls == prediction
+            new_weight = self.gamma * self.W[cls] + int(has_new_item)
+            new_rho = (
+                min(1.0, self.per_class / new_weight)
+                if new_weight > 0.0
+                else 1.0
+            )
+            old_ratio = self.gamma * new_rho / self.rho[cls]
 
-    def get_occupancy(self):
-        return len(self.data[0])
+            old_latent = self._downsample(
+                self.data[cls],
+                self.partial[cls],
+                self.sample_size[cls],
+                old_ratio,
+            )
+            if has_new_item:
+                new_latent = self._downsample(
+                    [new_item],
+                    None,
+                    1.0,
+                    new_rho,
+                )
+                latent = self._union(old_latent, new_latent)
+            else:
+                latent = old_latent
 
-    def add_instance(self, instance):
-        assert (len(instance) == 3)
+            self.data[cls], self.partial[cls], self.sample_size[cls] = latent
+            self.W[cls] = new_weight
+            self.rho[cls] = new_rho
 
-        if self.get_occupancy() >= self.capacity:
-            self.remove_instance()
-
-        for i, dim in enumerate(self.data):
-            dim.append(instance[i])
-
-    def remove_instance(self):
-        for dim in self.data:
-            dim.pop(0)
-        pass
-
-class HUS:
-    """High-confidence uniform sampling."""
-    def __init__(self, capacity):
-        self.data = [[], [], [], []]  # [features, pseudo_labels, domains, confidences]
-        self.capacity = capacity
-    
-    def get_memory(self):
-        return self.data
-    
-    def get_occupancy(self):
-        return len(self.data[0])
-    
-    def add_instance(self, instance):
-        """instance: [feature, pseudo_label, domain, confidence]"""
-        assert len(instance) == 4
-        
-        if self.get_occupancy() >= self.capacity:
-            self.remove_instance(instance[3])  # pass confidence
-        
-        for i, dim in enumerate(self.data):
-            dim.append(instance[i])
-    
-    def remove_instance(self, new_confidence):
-        """Remove lowest confidence sample if new sample has higher confidence."""
-        confidences = self.data[3]
-        min_conf_idx = confidences.index(min(confidences))
-        
-        if new_confidence > confidences[min_conf_idx]:
-            for dim in self.data:
-                dim.pop(min_conf_idx)
-            return True
-        return False
-
-class ConfFIFO:
-    def __init__(self, capacity, threshold):
-        self.data = [[], [], [], []]
-        self.capacity = capacity
-        self.threshold = threshold
-        pass
-
-    def set_memory(self, state_dict):  # for tta_attack
-        self.data = [ls[:] for ls in state_dict['data']]
-        self.threshold = state_dict['threshold']
-        if 'capacity' in state_dict.keys():
-            self.capacity = state_dict['capacity']
-
-    def save_state_dict(self):
-        dic = {}
-        dic['data'] = [ls[:] for ls in self.data]
-        dic['capacity'] = self.capacity
-        dic['threshold'] = self.threshold
-        return dic
+        self._sample_cache = None
+        self._class_dist_cache = None
 
     def get_memory(self):
-        return self.data[:3]
+        """Return CPU images, pseudo-labels and stored teacher confidences."""
+        self._ensure_sample_cache()
+        return tuple(list(values) for values in self._sample_cache)
 
     def get_occupancy(self):
-        return len(self.data[0])
+        self._ensure_sample_cache()
+        return sum(self._class_dist_cache)
 
-    def add_instance(self, instance):
-        assert (len(instance) == 4)
-
-        if instance[3] < self.threshold:
-            return
-
-        if self.get_occupancy() >= self.capacity:
-            self.remove_instance()
-
-        for i, dim in enumerate(self.data):
-            dim.append(instance[i])
-
-    def remove_instance(self):
-        for dim in self.data:
-            dim.pop(0)
-        pass
-
-    def reset_value(self, feats, cls, aux):
-        self.data = [[], [], [], []]
-    def __init__(self, capacity):
-        self.data = [[], [], []]
-        self.capacity = capacity
-        pass
-
-    def get_memory(self):
-        return self.data
-
-    def get_occupancy(self):
-        return len(self.data[0])
-
-    def add_instance(self, instance):
-        assert (len(instance) == 3)
-
-        if self.get_occupancy() >= self.capacity:
-            self.remove_instance()
-
-        for i, dim in enumerate(self.data):
-            dim.append(instance[i])
-
-    def remove_instance(self):
-        for dim in self.data:
-            dim.pop(0)
-        pass
+    def per_class_dist(self):
+        self._ensure_sample_cache()
+        return list(self._class_dist_cache)

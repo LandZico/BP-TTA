@@ -19,7 +19,12 @@ class BPTTA(BaseAdapter):
         self.batch_size_per_class = cfg.ADAPTER.BPTTA.BATCH_SIZE_PER_CLASS
         self.num_classes = cfg.CORRUPTION.NUM_CLASS
         self.nu = cfg.ADAPTER.BPTTA.NU
-        self.mem = memory.MB(capacity=self.cfg.ADAPTER.BPTTA.MEMORY_SIZE, num_class=cfg.CORRUPTION.NUM_CLASS, per_class=cfg.ADAPTER.BPTTA.MEMORY_PER_CLASS)
+        self.mem = memory.CRMB(
+            num_class=self.num_classes,
+            per_class=cfg.ADAPTER.BPTTA.MEMORY_PER_CLASS,
+            confidence_threshold=cfg.ADAPTER.BPTTA.MEMORY_CONF_THRESH,
+            half_life=cfg.ADAPTER.BPTTA.MEMORY_HALF_LIFE,
+        )
         self.transform = get_tta_transforms(cfg)
         self.lamda = cfg.ADAPTER.BPTTA.LAMBDA
         self.feature_extractor, self.classifier = split_up_model(
@@ -95,18 +100,11 @@ class BPTTA(BaseAdapter):
         with torch.no_grad():
             self.model_ema.eval()
             ema_out = self.model_ema(x)
-            predict = torch.softmax(ema_out, dim=1) 
-            pseudo_label = torch.argmax(predict, dim=1) 
-            entropy = torch.sum(- predict * torch.log(predict + 1e-6), dim=1) 
-            confidence = predict.max(dim=1)[0] 
+            confidence, pseudo_label = torch.softmax(ema_out, dim=1).max(dim=1)
 
-        for i, data in enumerate(x):
-            p_l = pseudo_label[i].item()
-            uncertainty = entropy[i].item()
-            conf = confidence[i].item()
-
-            current_instance = (data, p_l, uncertainty, conf)
-            self.mem.add_instance(current_instance)
+        # Update in stream order before drawing the balanced batch.
+        for data, label, conf in zip(x, pseudo_label.tolist(), confidence.tolist()):
+            self.mem.add_instance((data, label, conf))
 
         self.update_model(self.model, self.optimizer, x, pseudo_label, confidence)
 
@@ -163,10 +161,10 @@ class BPTTA(BaseAdapter):
             conf = curr_conf[i].item()
             curr_by_class[lbl].append((curr_x[i].to(device), conf))
 
-        mem_data, mem_labels, _, mem_conf = self.mem.get_memory()
+        mem_data, mem_labels, mem_conf = self.mem.get_memory()
         mem_by_class = defaultdict(list)
         for data, lbl, conf in zip(mem_data, mem_labels, mem_conf):
-            mem_by_class[lbl].append((data.to(device), conf))
+            mem_by_class[lbl].append((data, conf))
 
         selected_imgs = []
         selected_labels = []
